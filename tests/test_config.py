@@ -1,4 +1,3 @@
-import pytest
 from src.common.config import Config
 
 
@@ -31,6 +30,22 @@ class TestConfig:
         data = config.to_dict()
         assert data["key1"] == "value1"
         assert data["key2"] == "value2"
+
+    def test_numeric_env_overrides_are_coerced(self, monkeypatch):
+        monkeypatch.setenv("AO_APP_PORT", "8080")
+        monkeypatch.setenv("AO_MODEL_TEMPERATURE", "0.75")
+        monkeypatch.setenv("AO_WORKER_RETRIES", "-2")
+        monkeypatch.setenv("AO_APP_NAME", "agent-orchestrator")
+
+        config = Config()
+
+        assert config.get("app.port") == 8080
+        assert isinstance(config.get("app.port"), int)
+        assert config.get("model.temperature") == 0.75
+        assert isinstance(config.get("model.temperature"), float)
+        assert config.get("worker.retries") == -2
+        assert isinstance(config.get("worker.retries"), int)
+        assert config.get("app.name") == "agent-orchestrator"
 
 # 2019-02-01T18:58:35 update
 

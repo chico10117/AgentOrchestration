@@ -2,7 +2,14 @@
 
 import os
 import json
+import re
 from typing import Any, Dict, Optional
+
+
+INTEGER_PATTERN = re.compile(r"^[+-]?\d+$")
+FLOAT_PATTERN = re.compile(
+    r"^[+-]?(?:(?:\d+\.\d*)|(?:\.\d+)|(?:\d+))(?:[eE][+-]?\d+)?$"
+)
 
 
 class Config:
@@ -21,7 +28,19 @@ class Config:
         for key, value in os.environ.items():
             if key.startswith(prefix):
                 config_key = key[len(prefix):].lower().replace("_", ".")
-                self._set_nested(config_key, value)
+                self._set_nested(config_key, self._coerce_env_value(value))
+
+    @staticmethod
+    def _coerce_env_value(value: str) -> Any:
+        """Coerce documented numeric AO_ overrides to int or float."""
+        stripped = value.strip()
+        if INTEGER_PATTERN.match(stripped):
+            return int(stripped)
+        if FLOAT_PATTERN.match(stripped) and (
+            "." in stripped or "e" in stripped.lower()
+        ):
+            return float(stripped)
+        return value
 
     def _set_nested(self, key: str, value: Any) -> None:
         parts = key.split(".")
