@@ -1,4 +1,3 @@
-import pytest
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -35,6 +34,111 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_deleted_workflow_prunes_pending_poll_tasks(self):
+        self.scheduler.enqueue(
+            {
+                "type": "poll",
+                "workflow_id": "workflow-1",
+                "workflow_revision": 4,
+                "workflow_attempt": 2,
+                "lifecycle_state": "running",
+                "payload": {"private": "not audited"},
+            }
+        )
+
+        removed = self.scheduler.mark_workflow_deleted(
+            "workflow-1",
+            revision=4,
+            attempt=2,
+        )
+
+        import asyncio
+        assert removed == 1
+        assert asyncio.run(self.scheduler.dequeue()) is None
+        assert self.scheduler.audit_events[-1] == {
+            "decision": "workflow_deleted",
+            "workflow_id": "workflow-1",
+            "revision": 4,
+            "attempt": 2,
+            "removed_poll_tasks": 1,
+        }
+
+    def test_deleted_workflow_prunes_scheduled_poll_tasks(self):
+        self.scheduler.schedule(
+            {
+                "type": "poll",
+                "workflow_id": "workflow-scheduled",
+                "workflow_revision": 2,
+                "workflow_attempt": 1,
+                "lifecycle_state": "running",
+            },
+            delay=0,
+        )
+
+        removed = self.scheduler.mark_workflow_deleted(
+            "workflow-scheduled",
+            revision=2,
+            attempt=1,
+        )
+
+        import asyncio
+        assert removed == 1
+        assert asyncio.run(self.scheduler.dequeue()) is None
+
+    def test_deleted_workflow_rejects_late_stale_poll_and_preserves_state(
+        self,
+    ):
+        self.scheduler.mark_workflow_deleted(
+            "workflow-2",
+            revision=3,
+            attempt=1,
+        )
+        stale_poll = {
+            "type": "poll",
+            "workflow_id": "workflow-2",
+            "workflow_revision": 3,
+            "workflow_attempt": 1,
+            "lifecycle_state": "running",
+            "payload": {"private": "not audited"},
+        }
+
+        task_id = self.scheduler.enqueue(stale_poll)
+
+        import asyncio
+        assert task_id is None
+        assert stale_poll["lifecycle_state"] == "running"
+        assert asyncio.run(self.scheduler.dequeue()) is None
+        audit = self.scheduler.audit_events[-1]
+        assert audit["decision"] == "rejected"
+        assert audit["reason"] == "workflow_deleted"
+        assert audit["action"] == "enqueue"
+        assert audit["workflow_id"] == "workflow-2"
+        assert audit["workflow_revision"] == 3
+        assert audit["workflow_attempt"] == 1
+        assert "payload" not in audit
+
+    def test_deleted_workflow_allows_newer_revision_poll(self):
+        self.scheduler.mark_workflow_deleted(
+            "workflow-3",
+            revision=3,
+            attempt=1,
+        )
+        task_id = self.scheduler.enqueue(
+            {
+                "type": "poll",
+                "workflow_id": "workflow-3",
+                "workflow_revision": 4,
+                "workflow_attempt": 1,
+                "lifecycle_state": "running",
+            }
+        )
+
+        import asyncio
+        task = asyncio.run(self.scheduler.dequeue())
+        assert task_id is not None
+        assert task["workflow_id"] == "workflow-3"
+        assert task["workflow_revision"] == 4
 
 # 2019-01-09T19:07:03 update
 

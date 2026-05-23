@@ -1,9 +1,8 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
-import asyncio
 import heapq
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
 
@@ -26,6 +25,19 @@ class PriorityQueue:
             return self._queue[0][2]
         return None
 
+    def remove_matching(self, predicate: Callable[[Any], bool]) -> int:
+        kept = []
+        removed = 0
+        for item in self._queue:
+            if predicate(item[2]):
+                removed += 1
+            else:
+                kept.append(item)
+        if removed:
+            self._queue = kept
+            heapq.heapify(self._queue)
+        return removed
+
     def __len__(self) -> int:
         return len(self._queue)
 
@@ -33,53 +45,222 @@ class PriorityQueue:
 class TaskScheduler:
     def __init__(self):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        self._scheduled: Dict[str, Dict] = {}
         self._in_flight: Dict[str, Dict] = {}
+        self._workflow_deletions: Dict[str, Dict[str, Any]] = {}
+        self._audit_events: List[Dict[str, Any]] = []
         self._max_retries = 3
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
+    @property
+    def audit_events(self) -> List[Dict[str, Any]]:
+        return list(self._audit_events)
+
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> Optional[str]:
         task_id = str(uuid4())
         task["id"] = task_id
         task["enqueued_at"] = time.time()
-        task["retries"] = 0
+        task["retries"] = task.get("retries", 0)
+        task["queue"] = queue
+        task["priority"] = priority
+
+        if self._reject_deleted_workflow_transition(task, "enqueue"):
+            return None
 
         if queue not in self._queues:
             self._queues[queue] = PriorityQueue()
         self._queues[queue].push(task, priority)
         return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> Optional[str]:
         task_id = str(uuid4())
         task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
+        task["enqueued_at"] = time.time()
+        task["retries"] = task.get("retries", 0)
+        task["queue"] = queue
+        task["priority"] = priority
+
+        if self._reject_deleted_workflow_transition(task, "schedule"):
+            return None
+
+        self._scheduled[task_id] = {
+            "task": task,
+            "run_at": time.time() + delay,
+            "queue": queue,
+            "priority": priority,
+        }
         return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
+    def mark_workflow_deleted(
+        self,
+        workflow_id: str,
+        revision: int = 0,
+        attempt: int = 0,
+    ) -> int:
+        self._workflow_deletions[workflow_id] = {
+            "revision": revision,
+            "attempt": attempt,
+            "deleted_at": time.time(),
+        }
+        removed = self._remove_workflow_tasks(workflow_id, revision, attempt)
+        self._audit_events.append(
+            {
+                "decision": "workflow_deleted",
+                "workflow_id": workflow_id,
+                "revision": revision,
+                "attempt": attempt,
+                "removed_poll_tasks": removed,
+            }
+        )
+        return removed
+
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+    ) -> Optional[Dict]:
         now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
+        expired = [
+            tid for tid, entry in self._scheduled.items()
+            if entry["run_at"] <= now
+        ]
         for tid in expired:
-            task = self._scheduled.pop(tid)
-            if task:
-                self.enqueue(task, queue)
+            entry = self._scheduled.pop(tid)
+            task = entry["task"]
+            if self._reject_deleted_workflow_transition(task, "dequeue"):
+                continue
+            if entry["queue"] not in self._queues:
+                self._queues[entry["queue"]] = PriorityQueue()
+            self._queues[entry["queue"]].push(task, entry["priority"])
 
         if queue in self._queues and len(self._queues[queue]) > 0:
-            task = self._queues[queue].pop()
-            if task:
+            while len(self._queues[queue]) > 0:
+                task = self._queues[queue].pop()
+                if not task:
+                    continue
+                if self._reject_deleted_workflow_transition(task, "dequeue"):
+                    continue
                 self._in_flight[task["id"]] = task
                 return task
         return None
 
     def complete(self, task_id: str) -> bool:
+        task = self._in_flight.get(task_id)
+        if task and self._reject_deleted_workflow_transition(task, "complete"):
+            self._in_flight.pop(task_id, None)
+            return False
         return self._in_flight.pop(task_id, None) is not None
 
     def fail(self, task_id: str, queue: str = "default") -> bool:
         task = self._in_flight.pop(task_id, None)
         if task:
+            if self._reject_deleted_workflow_transition(task, "retry"):
+                return False
             task["retries"] += 1
             if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
-                return True
+                task_id = self.enqueue(
+                    task,
+                    queue,
+                    priority=task.get("priority", 0),
+                )
+                return task_id is not None
         return False
+
+    def _remove_workflow_tasks(
+        self,
+        workflow_id: str,
+        revision: int,
+        attempt: int,
+    ) -> int:
+        removed = 0
+        for queue in self._queues.values():
+            removed += queue.remove_matching(
+                lambda task: self._is_stale_workflow_task(
+                    task,
+                    workflow_id,
+                    revision,
+                    attempt,
+                )
+            )
+        for task_id, entry in list(self._scheduled.items()):
+            if self._is_stale_workflow_task(
+                entry["task"],
+                workflow_id,
+                revision,
+                attempt,
+            ):
+                self._scheduled.pop(task_id, None)
+                removed += 1
+        for task_id, task in list(self._in_flight.items()):
+            if self._is_stale_workflow_task(
+                task,
+                workflow_id,
+                revision,
+                attempt,
+            ):
+                self._in_flight.pop(task_id, None)
+                removed += 1
+        return removed
+
+    def _reject_deleted_workflow_transition(
+        self,
+        task: Dict,
+        action: str,
+    ) -> bool:
+        workflow_id = task.get("workflow_id")
+        if not workflow_id or workflow_id not in self._workflow_deletions:
+            return False
+
+        deletion = self._workflow_deletions[workflow_id]
+        if not self._is_stale_workflow_task(
+            task,
+            workflow_id,
+            deletion["revision"],
+            deletion["attempt"],
+        ):
+            return False
+
+        self._audit_events.append(
+            {
+                "decision": "rejected",
+                "reason": "workflow_deleted",
+                "action": action,
+                "task_id": task.get("id"),
+                "workflow_id": workflow_id,
+                "workflow_revision": int(task.get("workflow_revision", 0)),
+                "workflow_attempt": int(task.get("workflow_attempt", 0)),
+                "lifecycle_state": task.get("lifecycle_state", "unknown"),
+                "deleted_revision": deletion["revision"],
+                "deleted_attempt": deletion["attempt"],
+            }
+        )
+        return True
+
+    @staticmethod
+    def _is_stale_workflow_task(
+        task: Dict,
+        workflow_id: str,
+        revision: int,
+        attempt: int,
+    ) -> bool:
+        if task.get("workflow_id") != workflow_id:
+            return False
+        lifecycle_state = task.get("lifecycle_state", "running")
+        if lifecycle_state in {"deleted", "cancelled", "completed", "failed"}:
+            return False
+        task_revision = int(task.get("workflow_revision", 0))
+        task_attempt = int(task.get("workflow_attempt", 0))
+        return task_revision <= revision and task_attempt <= attempt
 
 # 2019-04-25T08:37:12 update
 
