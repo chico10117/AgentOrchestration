@@ -1,9 +1,8 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
-import asyncio
 import heapq
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 
@@ -31,55 +30,172 @@ class PriorityQueue:
 
 
 class TaskScheduler:
-    def __init__(self):
+    def __init__(self, reservation_timeout: float = 300.0):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        self._scheduled: Dict[str, Dict] = {}
         self._in_flight: Dict[str, Dict] = {}
+        self._reservations: Dict[str, Dict] = {}
+        self._audit_log: List[Dict] = []
         self._max_retries = 3
+        self._reservation_timeout = reservation_timeout
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
         task["enqueued_at"] = time.time()
         task["retries"] = 0
+        task["priority"] = priority
 
-        if queue not in self._queues:
-            self._queues[queue] = PriorityQueue()
-        self._queues[queue].push(task, priority)
+        self._push_existing(task, queue, priority)
         return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
+        task["retries"] = task.get("retries", 0)
+        task["priority"] = priority
+        self._scheduled[task_id] = {
+            "due_at": time.time() + delay,
+            "task": task,
+            "queue": queue,
+            "priority": priority,
+        }
         return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+        worker_id: Optional[str] = None,
+    ) -> Optional[Dict]:
         now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
+        expired = [
+            tid
+            for tid, entry in self._scheduled.items()
+            if entry["due_at"] <= now
+        ]
         for tid in expired:
-            task = self._scheduled.pop(tid)
-            if task:
-                self.enqueue(task, queue)
+            entry = self._scheduled.pop(tid)
+            self._push_existing(
+                entry["task"],
+                entry["queue"],
+                entry["priority"],
+            )
+
+        self.reclaim_abandoned(now=now)
 
         if queue in self._queues and len(self._queues[queue]) > 0:
             task = self._queues[queue].pop()
             if task:
                 self._in_flight[task["id"]] = task
+                self._reservations[task["id"]] = {
+                    "queue": queue,
+                    "priority": task.get("priority", 0),
+                    "reserved_at": now,
+                    "worker_id": worker_id,
+                }
                 return task
         return None
 
     def complete(self, task_id: str) -> bool:
-        return self._in_flight.pop(task_id, None) is not None
+        task = self._in_flight.pop(task_id, None)
+        reservation = self._reservations.pop(task_id, None)
+        if task is None or reservation is None:
+            self._audit("stale_complete_rejected", task_id=task_id)
+            return False
+        return True
 
     def fail(self, task_id: str, queue: str = "default") -> bool:
         task = self._in_flight.pop(task_id, None)
+        reservation = self._reservations.pop(task_id, None)
         if task:
             task["retries"] += 1
             if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
+                target_queue = reservation["queue"] if reservation else queue
+                self._push_existing(
+                    task,
+                    target_queue,
+                    priority=task.get("priority", 0),
+                )
                 return True
         return False
+
+    def reclaim_abandoned(
+        self,
+        worker_id: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> int:
+        now = time.time() if now is None else now
+        reclaimed = 0
+        for task_id, reservation in list(self._reservations.items()):
+            worker_matches = (
+                worker_id is not None
+                and reservation["worker_id"] == worker_id
+            )
+            lease_expired = (
+                now - reservation["reserved_at"] >= self._reservation_timeout
+            )
+            if not worker_matches and not lease_expired:
+                continue
+
+            task = self._in_flight.pop(task_id, None)
+            self._reservations.pop(task_id, None)
+            if task is None:
+                continue
+
+            task["reclaims"] = task.get("reclaims", 0) + 1
+            self._push_existing(
+                task,
+                reservation["queue"],
+                reservation["priority"],
+            )
+            self._audit(
+                "reclaimed_abandoned_reservation",
+                task_id=task_id,
+                queue=reservation["queue"],
+                worker_id=reservation["worker_id"],
+                reason=(
+                    "worker_disconnect"
+                    if worker_matches
+                    else "lease_expired"
+                ),
+            )
+            reclaimed += 1
+        return reclaimed
+
+    def audit_log(self) -> List[Dict]:
+        return list(self._audit_log)
+
+    def _push_existing(
+        self,
+        task: Dict,
+        queue: str,
+        priority: int = 0,
+    ) -> None:
+        if queue not in self._queues:
+            self._queues[queue] = PriorityQueue()
+        task["priority"] = priority
+        self._queues[queue].push(task, priority)
+
+    def _audit(self, action: str, **fields: Any) -> None:
+        self._audit_log.append(
+            {
+                "action": action,
+                "at": time.time(),
+                **fields,
+            },
+        )
 
 # 2019-04-25T08:37:12 update
 

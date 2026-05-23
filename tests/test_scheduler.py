@@ -1,4 +1,3 @@
-import pytest
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -35,6 +34,35 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_worker_disconnect_reclaims_reserved_task_once(self):
+        task_id = self.scheduler.enqueue({"type": "reserved"}, priority=5)
+        import asyncio
+        task = asyncio.run(self.scheduler.dequeue(worker_id="worker-1"))
+
+        assert task["id"] == task_id
+        assert self.scheduler.reclaim_abandoned(worker_id="worker-1") == 1
+        assert not self.scheduler.complete(task_id)
+
+        reclaimed = asyncio.run(self.scheduler.dequeue(worker_id="worker-2"))
+        assert reclaimed["id"] == task_id
+        assert reclaimed["type"] == "reserved"
+        assert reclaimed["reclaims"] == 1
+        assert self.scheduler.complete(task_id)
+
+    def test_expired_reservation_is_reclaimed_before_next_dequeue(self):
+        scheduler = TaskScheduler(reservation_timeout=0)
+        task_id = scheduler.enqueue({"type": "lease"})
+        import asyncio
+        task = asyncio.run(scheduler.dequeue(worker_id="worker-1"))
+
+        assert task["id"] == task_id
+        reclaimed = asyncio.run(scheduler.dequeue(worker_id="worker-2"))
+        assert reclaimed["id"] == task_id
+
+        audit = scheduler.audit_log()
+        assert audit[-1]["action"] == "reclaimed_abandoned_reservation"
+        assert audit[-1]["reason"] == "lease_expired"
 
 # 2019-01-09T19:07:03 update
 
