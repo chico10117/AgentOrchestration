@@ -1,4 +1,3 @@
-import pytest
 from src.common.metrics import MetricsCollector
 
 
@@ -22,7 +21,25 @@ class TestMetricsCollector:
         self.metrics.observe("response.time", 1.5)
         snapshot = self.metrics.snapshot()
         assert snapshot["histograms"]["response.time"]["count"] == 2
+        assert snapshot["histograms"]["response.time"]["sum"] == 2.0
         assert snapshot["histograms"]["response.time"]["avg"] == 1.0
+        assert snapshot["histograms"]["response.time"]["min"] == 0.5
+        assert snapshot["histograms"]["response.time"]["max"] == 1.5
+
+    def test_histogram_min_max_tracks_spikes(self):
+        self.metrics.observe("response.time", 1.0)
+        self.metrics.observe("response.time", 30.0)
+        self.metrics.observe("response.time", 2.0)
+
+        histogram = self.metrics.snapshot()["histograms"]["response.time"]
+
+        assert histogram == {
+            "count": 3,
+            "sum": 33.0,
+            "avg": 11.0,
+            "min": 1.0,
+            "max": 30.0,
+        }
 
     def test_timer(self):
         self.metrics.start_timer("operation")
