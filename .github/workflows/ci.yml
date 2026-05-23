@@ -27,3 +27,15 @@ jobs:
         run: uv run pytest --cov=src tests/
       - name: Lint
         run: uv run flake8 src/ tests/
+
+  runtime-image:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build runtime image
+        run: docker build --pull -t agent-orchestrator:ci .
+      - name: Inspect runtime image cache directories
+        run: python scripts/inspect_runtime_image.py agent-orchestrator:ci
+      - name: Record runtime image size
+        run: docker image inspect agent-orchestrator:ci --format 'Runtime image size: {{.Size}} bytes'

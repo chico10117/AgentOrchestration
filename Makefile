@@ -1,4 +1,6 @@
-.PHONY: install test lint clean build run
+.PHONY: install test lint clean build run docker-build docker-inspect docker-up docker-down
+
+IMAGE ?= agent-orchestrator:local
 
 install:
 	uv sync
@@ -21,13 +23,16 @@ run:
 	uvicorn src.api.server:create_app --reload --host 0.0.0.0 --port 8000
 
 docker-build:
-	docker compose -f infra/docker-compose.yml build
+	docker build --pull -t $(IMAGE) .
+
+docker-inspect: docker-build
+	python scripts/inspect_runtime_image.py $(IMAGE)
 
 docker-up:
-	docker compose -f infra/docker-compose.yml up -d
+	docker run --rm -p 8000:8000 $(IMAGE)
 
 docker-down:
-	docker compose -f infra/docker-compose.yml down
+	@echo "No persistent Docker compose stack is defined."
 
 # 2019-01-15T19:25:56 update
 
