@@ -1,8 +1,11 @@
 """Workflow Manager — Defines and executes multi-step agent workflows."""
 
+import logging
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 
 class StepStatus(Enum):
@@ -13,13 +16,25 @@ class StepStatus(Enum):
     SKIPPED = "skipped"
 
 
+class WorkflowDependencyError(ValueError):
+    """Raised when a workflow dependency graph is invalid."""
+
+
 class WorkflowStep:
-    def __init__(self, name: str, handler: Callable, retries: int = 0, timeout: int = 300):
+    def __init__(
+        self,
+        name: str,
+        handler: Callable,
+        retries: int = 0,
+        timeout: int = 300,
+        dependencies: Optional[List[str]] = None,
+    ):
         self.id = str(uuid4())
         self.name = name
         self.handler = handler
         self.retries = retries
         self.timeout = timeout
+        self.dependencies = list(dependencies or [])
         self.status = StepStatus.PENDING
         self.result: Any = None
         self.error: Optional[str] = None
@@ -33,14 +48,77 @@ class Workflow:
         self.steps: List[WorkflowStep] = []
         self._step_map: Dict[str, WorkflowStep] = {}
         self.status = StepStatus.PENDING
+        self.audit_records: List[Dict[str, Any]] = []
 
     def add_step(self, step: WorkflowStep) -> "Workflow":
+        if step.id in self._step_map:
+            raise WorkflowDependencyError("duplicate workflow step")
+        missing = [
+            dependency_id
+            for dependency_id in step.dependencies
+            if dependency_id not in self._step_map
+        ]
+        if missing:
+            raise WorkflowDependencyError("unknown workflow dependency")
         self.steps.append(step)
         self._step_map[step.id] = step
         return self
 
     def get_step(self, step_id: str) -> Optional[WorkflowStep]:
         return self._step_map.get(step_id)
+
+    def dependency_decision(self, step: WorkflowStep) -> Dict[str, Any]:
+        dependencies = [
+            self._step_map[dependency_id]
+            for dependency_id in step.dependencies
+        ]
+        failed = [
+            dependency.id
+            for dependency in dependencies
+            if dependency.status == StepStatus.FAILED
+        ]
+        if failed:
+            return {
+                "allowed": False,
+                "decision": "reject_failed_dependency",
+                "failed_dependencies": failed,
+            }
+
+        waiting = [
+            dependency.id
+            for dependency in dependencies
+            if dependency.status != StepStatus.COMPLETED
+        ]
+        if waiting:
+            return {
+                "allowed": False,
+                "decision": "defer_dependency_not_ready",
+                "waiting_dependencies": waiting,
+            }
+
+        return {"allowed": True, "decision": "allow"}
+
+    def record_dependency_decision(
+        self,
+        step: WorkflowStep,
+        decision: Dict[str, Any],
+    ) -> None:
+        record = {
+            "workflow_id": self.id,
+            "step_id": step.id,
+            "step_name": step.name,
+            "decision": decision["decision"],
+            "dependency_count": len(step.dependencies),
+            "failed_dependencies": decision.get("failed_dependencies", []),
+            "waiting_dependencies": decision.get("waiting_dependencies", []),
+        }
+        self.audit_records.append(record)
+        logger.info(
+            "workflow dependency decision: workflow=%s step=%s decision=%s",
+            self.id,
+            step.id,
+            decision["decision"],
+        )
 
 
 class WorkflowManager:
@@ -66,8 +144,20 @@ class WorkflowManager:
         if not workflow:
             return False
 
-        workflow.status = StepStatus.RUNNING
         for step in workflow.steps:
+            if step.status != StepStatus.PENDING:
+                continue
+
+            decision = workflow.dependency_decision(step)
+            if not decision["allowed"]:
+                workflow.record_dependency_decision(step, decision)
+                if decision["decision"] == "reject_failed_dependency":
+                    step.status = StepStatus.SKIPPED
+                    step.error = "dependency failed"
+                    workflow.status = StepStatus.FAILED
+                return False
+
+            workflow.status = StepStatus.RUNNING
             step.status = StepStatus.RUNNING
             try:
                 result = step.handler()
@@ -77,6 +167,12 @@ class WorkflowManager:
                 step.error = str(e)
                 step.status = StepStatus.FAILED
                 workflow.status = StepStatus.FAILED
+                workflow.audit_records.append({
+                    "workflow_id": workflow.id,
+                    "step_id": step.id,
+                    "step_name": step.name,
+                    "decision": "handler_failed",
+                })
                 return False
 
         workflow.status = StepStatus.COMPLETED
