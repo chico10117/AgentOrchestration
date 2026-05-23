@@ -1,4 +1,3 @@
-import pytest
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -35,6 +34,44 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_capacity_limiter_defers_and_audits_next_task(self):
+        scheduler = TaskScheduler(max_in_flight_per_queue=1)
+        first_id = scheduler.enqueue({"type": "first"})
+        second_id = scheduler.enqueue({"type": "second"})
+
+        import asyncio
+        first = asyncio.run(scheduler.dequeue())
+        assert first["id"] == first_id
+
+        blocked = asyncio.run(scheduler.dequeue())
+        assert blocked is None
+
+        audit = scheduler.audit_records()
+        assert audit[-1]["action"] == "dequeue"
+        assert audit[-1]["decision"] == "deferred"
+        assert audit[-1]["reason"] == "capacity_limit_reached"
+        assert audit[-1]["task_id"] == second_id
+        assert "payload" not in audit[-1]
+
+        assert scheduler.complete(first_id)
+        second = asyncio.run(scheduler.dequeue())
+        assert second["id"] == second_id
+        assert second["type"] == "second"
+
+    def test_duplicate_completion_is_rejected_and_audited(self):
+        task_id = self.scheduler.enqueue({"type": "test"})
+
+        import asyncio
+        task = asyncio.run(self.scheduler.dequeue())
+        assert task["id"] == task_id
+        assert self.scheduler.complete(task_id)
+
+        assert not self.scheduler.complete(task_id)
+        audit = self.scheduler.audit_records()
+        assert audit[-1]["action"] == "complete"
+        assert audit[-1]["decision"] == "rejected"
+        assert audit[-1]["reason"] == "stale_or_unknown_task"
 
 # 2019-01-09T19:07:03 update
 

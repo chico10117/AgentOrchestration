@@ -1,9 +1,10 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
-import asyncio
+from collections import deque
 import heapq
+from threading import RLock
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Deque, Dict, List, Optional
 from uuid import uuid4
 
 
@@ -31,55 +32,224 @@ class PriorityQueue:
 
 
 class TaskScheduler:
-    def __init__(self):
+    def __init__(
+        self,
+        max_in_flight_per_queue: Optional[int] = None,
+        audit_limit: int = 100,
+    ):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        self._scheduled: Dict[str, Dict[str, Any]] = {}
         self._in_flight: Dict[str, Dict] = {}
+        self._task_meta: Dict[str, Dict[str, Any]] = {}
+        self._audit_records: Deque[Dict[str, Any]] = deque(maxlen=audit_limit)
+        self._max_in_flight_per_queue = max_in_flight_per_queue
         self._max_retries = 3
+        self._lock = RLock()
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
-        task_id = str(uuid4())
-        task["id"] = task_id
-        task["enqueued_at"] = time.time()
-        task["retries"] = 0
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
+        with self._lock:
+            task_id = str(uuid4())
+            task["id"] = task_id
+            task["enqueued_at"] = time.time()
+            task["retries"] = 0
+            self._push_ready(task, queue, priority)
+            self._audit("enqueue", "accepted", "queued", task_id, queue)
+            return task_id
 
+    def _push_ready(self, task: Dict, queue: str, priority: int = 0) -> None:
         if queue not in self._queues:
             self._queues[queue] = PriorityQueue()
         self._queues[queue].push(task, priority)
-        return task_id
+        self._task_meta[task["id"]] = {"queue": queue, "priority": priority}
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
-        task_id = str(uuid4())
-        task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
-        return task_id
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
+        with self._lock:
+            task_id = str(uuid4())
+            task["id"] = task_id
+            task["enqueued_at"] = time.time()
+            task["retries"] = 0
+            self._scheduled[task_id] = {
+                "run_at": time.time() + delay,
+                "task": task,
+                "queue": queue,
+                "priority": priority,
+            }
+            self._task_meta[task_id] = {
+                "queue": queue,
+                "priority": priority,
+                "scheduled": True,
+            }
+            self._audit("schedule", "accepted", "scheduled", task_id, queue)
+            return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
-        now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
-        for tid in expired:
-            task = self._scheduled.pop(tid)
-            if task:
-                self.enqueue(task, queue)
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+    ) -> Optional[Dict]:
+        with self._lock:
+            self._release_due_scheduled()
+            if queue in self._queues and len(self._queues[queue]) > 0:
+                if not self._queue_has_capacity(queue):
+                    task = self._queues[queue].peek()
+                    self._audit(
+                        "dequeue",
+                        "deferred",
+                        "capacity_limit_reached",
+                        task["id"] if task else None,
+                        queue,
+                        in_flight=self._in_flight_count(queue),
+                        limit=self._max_in_flight_per_queue,
+                    )
+                    return None
 
-        if queue in self._queues and len(self._queues[queue]) > 0:
-            task = self._queues[queue].pop()
-            if task:
-                self._in_flight[task["id"]] = task
-                return task
+                task = self._queues[queue].pop()
+                if task:
+                    self._in_flight[task["id"]] = task
+                    priority = self._task_meta.get(task["id"], {}).get(
+                        "priority",
+                        0,
+                    )
+                    self._task_meta[task["id"]] = {
+                        "queue": queue,
+                        "priority": priority,
+                    }
+                    self._audit(
+                        "dequeue",
+                        "accepted",
+                        "dispatched",
+                        task["id"],
+                        queue,
+                    )
+                    return task
         return None
 
     def complete(self, task_id: str) -> bool:
-        return self._in_flight.pop(task_id, None) is not None
+        with self._lock:
+            task = self._in_flight.pop(task_id, None)
+            queue = self._task_meta.get(task_id, {}).get("queue", "unknown")
+            if task is None:
+                self._audit(
+                    "complete",
+                    "rejected",
+                    "stale_or_unknown_task",
+                    task_id,
+                    queue,
+                )
+                return False
+            self._audit("complete", "accepted", "completed", task_id, queue)
+            self._task_meta.pop(task_id, None)
+            return True
 
     def fail(self, task_id: str, queue: str = "default") -> bool:
-        task = self._in_flight.pop(task_id, None)
-        if task:
+        with self._lock:
+            task = self._in_flight.pop(task_id, None)
+            meta = self._task_meta.get(
+                task_id,
+                {"queue": queue, "priority": 0},
+            )
+            if task is None:
+                self._audit(
+                    "fail",
+                    "rejected",
+                    "stale_or_unknown_task",
+                    task_id,
+                    meta["queue"],
+                )
+                return False
+
             task["retries"] += 1
             if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
+                self._push_ready(
+                    task,
+                    meta["queue"],
+                    priority=meta["priority"],
+                )
+                self._audit(
+                    "fail",
+                    "accepted",
+                    "retry_scheduled",
+                    task_id,
+                    meta["queue"],
+                )
                 return True
-        return False
+
+            self._audit(
+                "fail",
+                "rejected",
+                "retry_limit_exceeded",
+                task_id,
+                meta["queue"],
+            )
+            self._task_meta.pop(task_id, None)
+            return False
+
+    def audit_records(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self._audit_records)
+
+    def _release_due_scheduled(self) -> None:
+        now = time.time()
+        due_ids = [
+            task_id for task_id, record in self._scheduled.items()
+            if record["run_at"] <= now
+        ]
+        for task_id in due_ids:
+            record = self._scheduled.pop(task_id)
+            self._push_ready(
+                record["task"],
+                record["queue"],
+                record["priority"],
+            )
+            self._audit(
+                "schedule",
+                "accepted",
+                "released",
+                task_id,
+                record["queue"],
+            )
+
+    def _queue_has_capacity(self, queue: str) -> bool:
+        if self._max_in_flight_per_queue is None:
+            return True
+        return self._in_flight_count(queue) < self._max_in_flight_per_queue
+
+    def _in_flight_count(self, queue: str) -> int:
+        return sum(
+            1 for task_id in self._in_flight
+            if self._task_meta.get(task_id, {}).get("queue") == queue
+        )
+
+    def _audit(
+        self,
+        action: str,
+        decision: str,
+        reason: str,
+        task_id: Optional[str],
+        queue: str,
+        **metadata: Any,
+    ) -> None:
+        record = {
+            "at": time.time(),
+            "action": action,
+            "decision": decision,
+            "reason": reason,
+            "task_id": task_id,
+            "queue": queue,
+        }
+        record.update(metadata)
+        self._audit_records.append(record)
 
 # 2019-04-25T08:37:12 update
 
