@@ -1,5 +1,7 @@
-import pytest
+import time
+
 from src.orchestrator.scheduler import TaskScheduler
+from src.common.metrics import metrics
 
 
 class TestTaskScheduler:
@@ -35,6 +37,66 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_large_artifact_upload_holds_task_lease(self):
+        self.scheduler.enqueue({"type": "artifact", "priority": 4}, priority=4)
+        import asyncio
+
+        task = asyncio.run(self.scheduler.dequeue())
+        assert self.scheduler.begin_artifact_upload(
+            task["id"],
+            lease_seconds=60,
+        )
+
+        duplicate = asyncio.run(self.scheduler.dequeue())
+        assert duplicate is None
+        assert self.scheduler.renew_artifact_upload_lease(task["id"])
+        assert self.scheduler.complete_artifact_upload(task["id"])
+        assert asyncio.run(self.scheduler.dequeue()) is None
+
+    def test_artifact_upload_lease_renewal_emits_metrics(self):
+        before = metrics.snapshot()["counters"].get(
+            "scheduler.artifact_upload.lease_renewed",
+            0,
+        )
+        self.scheduler.enqueue({"type": "artifact"})
+        import asyncio
+
+        task = asyncio.run(self.scheduler.dequeue())
+        self.scheduler.begin_artifact_upload(task["id"], lease_seconds=10)
+
+        assert self.scheduler.renew_artifact_upload_lease(
+            task["id"],
+            lease_seconds=10,
+        )
+
+        after = metrics.snapshot()["counters"].get(
+            "scheduler.artifact_upload.lease_renewed",
+            0,
+        )
+        assert after == before + 1
+        assert task["upload_lease_renewals"] == 1
+
+    def test_expired_artifact_upload_recovers_through_retry_path(self):
+        self.scheduler.enqueue({"type": "artifact", "priority": 7}, priority=7)
+        import asyncio
+
+        task = asyncio.run(self.scheduler.dequeue())
+        task_id = task["id"]
+        self.scheduler.begin_artifact_upload(
+            task_id,
+            lease_seconds=1,
+            upload_timeout_seconds=30,
+        )
+
+        recovered = self.scheduler.recover_expired_uploads(now=time.time() + 2)
+        retry = asyncio.run(self.scheduler.dequeue())
+
+        assert recovered == {task_id: "lease_expired"}
+        assert retry["id"] == task_id
+        assert retry["retries"] == 1
+        assert retry["upload_state"] == "expired"
+        assert retry["upload_recovery_reason"] == "lease_expired"
 
 # 2019-01-09T19:07:03 update
 
