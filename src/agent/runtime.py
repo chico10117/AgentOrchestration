@@ -23,8 +23,14 @@ class AgentRuntime:
         self._processes: Dict[str, subprocess.Popen] = {}
         self._states: Dict[str, RuntimeState] = {}
 
-    def start(self, agent_id: str, command: list, env: Optional[Dict] = None) -> bool:
-        if agent_id in self._processes and self._processes[agent_id].poll() is None:
+    def start(
+        self,
+        agent_id: str,
+        command: list,
+        env: Optional[Dict] = None,
+    ) -> bool:
+        existing = self._processes.get(agent_id)
+        if existing and existing.poll() is None:
             logger.warning(f"Agent {agent_id} is already running")
             return False
 
@@ -51,6 +57,9 @@ class AgentRuntime:
             return False
 
     def stop(self, agent_id: str, timeout: int = 10) -> bool:
+        if timeout <= 0:
+            raise ValueError("timeout must be positive")
+
         proc = self._processes.get(agent_id)
         if not proc or proc.poll() is not None:
             return False
