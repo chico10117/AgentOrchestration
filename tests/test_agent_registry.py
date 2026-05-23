@@ -1,5 +1,9 @@
 import pytest
-from src.agent.registry import AgentRegistry, AgentStatus
+from src.agent.registry import (
+    AgentRegistry,
+    AgentStatus,
+    CapabilityContractError,
+)
 
 
 class TestAgentRegistry:
@@ -47,6 +51,81 @@ class TestAgentRegistry:
 
     def test_delete_nonexistent_agent(self):
         assert not self.registry.delete("nonexistent-id")
+
+    def test_capability_contract_change_invalidates_cached_schema(self):
+        contract = {
+            "name": "worker.processor",
+            "version": "1.0.0",
+            "required_fields": ["input"],
+        }
+        agent_id = self.registry.register(
+            "test-agent",
+            "worker.processor",
+            {
+                "capability_contract": contract,
+                "schema": {"input": "string"},
+            },
+        )
+
+        assert self.registry.get_schema(agent_id) == {"input": "string"}
+
+        assert self.registry.update_capability_contract(
+            agent_id,
+            {
+                "name": "worker.processor",
+                "version": "1.1.0",
+                "required_fields": ["input", "trace_id"],
+            },
+        )
+
+        assert self.registry.get_schema(agent_id) is None
+        agent = self.registry.get(agent_id)
+        assert agent["status"] == AgentStatus.PENDING.value
+        assert any(
+            decision["action"] == "invalidate_schema"
+            and decision["agent_id"] == agent_id
+            and decision["accepted"]
+            for decision in self.registry.schema_decisions()
+        )
+
+    def test_incompatible_contract_change_preserves_schema_and_state(self):
+        contract = {
+            "name": "worker.processor",
+            "version": "2.0.0",
+            "required_fields": ["input", "trace_id"],
+        }
+        agent_id = self.registry.register(
+            "test-agent",
+            "worker.processor",
+            {
+                "capability_contract": contract,
+                "schema": {"input": "string", "trace_id": "string"},
+            },
+        )
+        self.registry.update_status(agent_id, AgentStatus.RUNNING)
+
+        with pytest.raises(CapabilityContractError):
+            self.registry.update_capability_contract(
+                agent_id,
+                {
+                    "name": "worker.processor",
+                    "version": "1.9.0",
+                    "required_fields": ["input"],
+                },
+            )
+
+        assert self.registry.get_schema(agent_id) == {
+            "input": "string",
+            "trace_id": "string",
+        }
+        agent = self.registry.get(agent_id)
+        assert agent["status"] == AgentStatus.RUNNING.value
+        assert any(
+            decision["action"] == "reject_contract"
+            and decision["agent_id"] == agent_id
+            and not decision["accepted"]
+            for decision in self.registry.schema_decisions()
+        )
 
 # 2019-01-23T10:28:57 update
 
