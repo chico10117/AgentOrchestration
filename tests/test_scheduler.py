@@ -1,4 +1,3 @@
-import pytest
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -35,6 +34,65 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_dependency_outage_defers_task_without_dispatch(self):
+        current_time = 1000.0
+        scheduler = TaskScheduler(
+            clock=lambda: current_time,
+            health_retry_delay=10.0,
+        )
+        scheduler.set_dependency_health(
+            "redis",
+            healthy=False,
+            reason="connection timeout",
+        )
+
+        task_id = scheduler.enqueue({
+            "type": "run",
+            "required_dependencies": ["redis"],
+        })
+
+        import asyncio
+        assert asyncio.run(scheduler.dequeue()) is None
+        assert scheduler.in_flight_ids() == []
+
+        scheduled = scheduler.scheduled_snapshot()
+        assert scheduled[task_id]["due_at"] == 1010.0
+        assert scheduled[task_id]["task"]["health_gate"] == {
+            "decision": "deferred",
+            "reason": "dependency_unhealthy",
+            "blocked_dependencies": ["redis"],
+            "deferred_at": 1000.0,
+            "retry_at": 1010.0,
+        }
+        assert (
+            scheduler.audit_log()[-1]["action"]
+            == "task_deferred_dependency_outage"
+        )
+
+    def test_dependency_recovery_dispatches_deferred_task(self):
+        current_time = 2000.0
+        scheduler = TaskScheduler(
+            clock=lambda: current_time,
+            health_retry_delay=5.0,
+        )
+        scheduler.set_dependency_health("billing-api", healthy=False)
+        task_id = scheduler.enqueue({
+            "type": "run",
+            "required_dependencies": "billing-api",
+        })
+
+        import asyncio
+        assert asyncio.run(scheduler.dequeue()) is None
+        assert task_id in scheduler.scheduled_snapshot()
+
+        scheduler.set_dependency_health("billing-api", healthy=True)
+        current_time = 2005.0
+        task = asyncio.run(scheduler.dequeue())
+
+        assert task["id"] == task_id
+        assert scheduler.in_flight_ids() == [task_id]
+        assert scheduler.complete(task_id)
 
 # 2019-01-09T19:07:03 update
 

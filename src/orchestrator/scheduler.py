@@ -1,9 +1,10 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
-import asyncio
 import heapq
+import threading
 import time
-from typing import Any, Dict, Optional
+from collections import deque
+from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
 
@@ -31,55 +32,205 @@ class PriorityQueue:
 
 
 class TaskScheduler:
-    def __init__(self):
+    def __init__(
+        self,
+        clock: Optional[Callable[[], float]] = None,
+        audit_limit: int = 50,
+        health_retry_delay: float = 30.0,
+    ):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        self._scheduled: Dict[str, Dict] = {}
         self._in_flight: Dict[str, Dict] = {}
+        self._dependency_health: Dict[str, Dict] = {}
+        self._audit = deque(maxlen=audit_limit)
+        self._clock = clock or time.time
+        self._health_retry_delay = health_retry_delay
+        self._lock = threading.RLock()
         self._max_retries = 3
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
-        task_id = str(uuid4())
-        task["id"] = task_id
-        task["enqueued_at"] = time.time()
-        task["retries"] = 0
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
+        with self._lock:
+            task_id = task.get("id") or str(uuid4())
+            task["id"] = task_id
+            task["enqueued_at"] = self._clock()
+            task["priority"] = priority
+            task["retries"] = task.get("retries", 0)
+            self._push_task(task, queue, priority)
+            return task_id
 
-        if queue not in self._queues:
-            self._queues[queue] = PriorityQueue()
-        self._queues[queue].push(task, priority)
-        return task_id
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
+        with self._lock:
+            task_id = task.get("id") or str(uuid4())
+            now = self._clock()
+            task["id"] = task_id
+            task["scheduled_at"] = now
+            task["priority"] = priority
+            task["retries"] = task.get("retries", 0)
+            self._scheduled[task_id] = {
+                "task": task,
+                "due_at": now + max(delay, 0),
+                "queue": queue,
+                "priority": priority,
+            }
+            return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
-        task_id = str(uuid4())
-        task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
-        return task_id
+    def set_dependency_health(
+        self,
+        dependency: str,
+        healthy: bool,
+        reason: Optional[str] = None,
+    ) -> None:
+        with self._lock:
+            self._dependency_health[dependency] = {
+                "healthy": healthy,
+                "reason": reason,
+                "updated_at": self._clock(),
+            }
+            self._record_audit(
+                "dependency_health_updated",
+                dependency=dependency,
+                healthy=healthy,
+                reason=reason,
+            )
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
-        now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
-        for tid in expired:
-            task = self._scheduled.pop(tid)
-            if task:
-                self.enqueue(task, queue)
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+    ) -> Optional[Dict]:
+        with self._lock:
+            now = self._clock()
+            expired = [
+                task_id
+                for task_id, record in self._scheduled.items()
+                if record["due_at"] <= now and record["queue"] == queue
+            ]
+            for task_id in expired:
+                record = self._scheduled.pop(task_id)
+                self._push_task(
+                    record["task"],
+                    record["queue"],
+                    record["priority"],
+                )
 
-        if queue in self._queues and len(self._queues[queue]) > 0:
-            task = self._queues[queue].pop()
-            if task:
-                self._in_flight[task["id"]] = task
-                return task
+            if queue in self._queues and len(self._queues[queue]) > 0:
+                task = self._queues[queue].pop()
+                if task:
+                    unhealthy = self._unhealthy_dependencies(task)
+                    if unhealthy:
+                        self._defer_for_health_gate(task, queue, unhealthy)
+                        return None
+                    self._in_flight[task["id"]] = task
+                    return task
         return None
 
     def complete(self, task_id: str) -> bool:
-        return self._in_flight.pop(task_id, None) is not None
+        with self._lock:
+            return self._in_flight.pop(task_id, None) is not None
 
     def fail(self, task_id: str, queue: str = "default") -> bool:
-        task = self._in_flight.pop(task_id, None)
-        if task:
-            task["retries"] += 1
-            if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
-                return True
+        with self._lock:
+            task = self._in_flight.pop(task_id, None)
+            if task:
+                task["retries"] += 1
+                if task["retries"] < self._max_retries:
+                    self._push_task(
+                        task,
+                        queue,
+                        priority=task.get("priority", 0),
+                    )
+                    return True
         return False
+
+    def scheduled_snapshot(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            return {
+                task_id: {
+                    "due_at": record["due_at"],
+                    "queue": record["queue"],
+                    "priority": record["priority"],
+                    "task": dict(record["task"]),
+                }
+                for task_id, record in self._scheduled.items()
+            }
+
+    def audit_log(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self._audit)
+
+    def in_flight_ids(self) -> List[str]:
+        with self._lock:
+            return list(self._in_flight)
+
+    def dependency_health_snapshot(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            return {
+                dependency: dict(status)
+                for dependency, status in self._dependency_health.items()
+            }
+
+    def _push_task(self, task: Dict, queue: str, priority: int) -> None:
+        if queue not in self._queues:
+            self._queues[queue] = PriorityQueue()
+        self._queues[queue].push(task, priority)
+
+    def _unhealthy_dependencies(self, task: Dict) -> List[str]:
+        dependencies = task.get("required_dependencies", [])
+        if isinstance(dependencies, str):
+            dependencies = [dependencies]
+        return [
+            dependency
+            for dependency in dependencies
+            if not self._dependency_health.get(
+                dependency,
+                {"healthy": True},
+            )["healthy"]
+        ]
+
+    def _defer_for_health_gate(
+        self,
+        task: Dict,
+        queue: str,
+        unhealthy_dependencies: List[str],
+    ) -> None:
+        now = self._clock()
+        retry_at = now + self._health_retry_delay
+        task["health_gate"] = {
+            "decision": "deferred",
+            "reason": "dependency_unhealthy",
+            "blocked_dependencies": unhealthy_dependencies,
+            "deferred_at": round(now, 6),
+            "retry_at": round(retry_at, 6),
+        }
+        self._scheduled[task["id"]] = {
+            "task": task,
+            "due_at": retry_at,
+            "queue": queue,
+            "priority": task.get("priority", 0),
+        }
+        self._record_audit(
+            "task_deferred_dependency_outage",
+            task_id=task["id"],
+            unhealthy_dependencies=unhealthy_dependencies,
+            retry_at=round(retry_at, 6),
+        )
+
+    def _record_audit(self, action: str, **metadata: Any) -> None:
+        self._audit.append({
+            "action": action,
+            **metadata,
+        })
 
 # 2019-04-25T08:37:12 update
 
