@@ -27,3 +27,54 @@ jobs:
         run: uv run pytest --cov=src tests/
       - name: Lint
         run: uv run flake8 src/ tests/
+
+  container-image-scan:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: scheduler
+            target: scheduler
+          - image: executor
+            target: executor
+          - image: sidecar
+            target: sidecar
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate image matrix entry
+        run: |
+          case "${{ matrix.image }}:${{ matrix.target }}" in
+            scheduler:scheduler|executor:executor|sidecar:sidecar) ;;
+            *)
+              echo "Unsupported worker image matrix entry: ${{ matrix.image }}:${{ matrix.target }}"
+              exit 1
+              ;;
+          esac
+      - name: Build ${{ matrix.image }} image
+        id: build
+        run: |
+          image_ref="agent-orchestrator-${{ matrix.image }}:${{ github.sha }}"
+          docker build \
+            --target "${{ matrix.target }}" \
+            --iidfile image-digest.txt \
+            --tag "$image_ref" \
+            .
+          echo "image_ref=$image_ref" >> "$GITHUB_OUTPUT"
+          echo "image_digest=$(cat image-digest.txt)" >> "$GITHUB_OUTPUT"
+      - name: Scan ${{ matrix.image }} image
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ steps.build.outputs.image_ref }}
+          format: table
+          exit-code: "1"
+          severity: HIGH,CRITICAL
+      - name: Record ${{ matrix.image }} scan digest
+        run: |
+          {
+            echo "### Container scan"
+            echo "- image: ${{ matrix.image }}"
+            echo "- target: ${{ matrix.target }}"
+            echo "- digest: ${{ steps.build.outputs.image_digest }}"
+          } >> "$GITHUB_STEP_SUMMARY"
