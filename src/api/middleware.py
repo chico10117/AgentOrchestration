@@ -2,7 +2,12 @@
 
 import time
 import logging
-from typing import Callable
+import uuid
+from collections import OrderedDict
+from contextvars import ContextVar
+from dataclasses import dataclass
+from threading import Lock
+from typing import Callable, Optional, Tuple
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
@@ -10,9 +15,167 @@ from starlette.responses import Response
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class RequestContext:
+    correlation_id: str
+    workspace_id: str
+    active_role: str
+
+
+_current_request_context: ContextVar[Optional[RequestContext]] = ContextVar(
+    "current_request_context",
+    default=None,
+)
+
+
+def get_request_context() -> Optional[RequestContext]:
+    return _current_request_context.get()
+
+
+def _header_value(request: Request, name: str) -> Optional[str]:
+    value = request.headers.get(name)
+    return value.strip() if value and value.strip() else None
+
+
+def _valid_context_value(value: str) -> bool:
+    if not 1 <= len(value) <= 128:
+        return False
+    return all(char.isalnum() or char in "._:-" for char in value)
+
+
+class RequestContextMiddleware(BaseHTTPMiddleware):
+    def __init__(self, app, max_tracked_correlations: int = 2048):
+        super().__init__(app)
+        self.max_tracked_correlations = max_tracked_correlations
+        self._lock = Lock()
+        self._correlation_scopes: "OrderedDict[str, Tuple[str, str]]" = (
+            OrderedDict()
+        )
+
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable,
+    ) -> Response:
+        supplied_correlation_id = _header_value(request, "X-Correlation-ID")
+        supplied_workspace_id = _header_value(request, "X-Workspace-ID")
+        supplied_active_role = (
+            _header_value(request, "X-Active-Role")
+            or _header_value(request, "X-Role")
+        )
+        correlation_id = supplied_correlation_id or str(uuid.uuid4())
+        workspace_id = supplied_workspace_id or "public"
+        active_role = supplied_active_role or "anonymous"
+
+        invalid_values = [
+            value for value in (correlation_id, workspace_id, active_role)
+            if not _valid_context_value(value)
+        ]
+        if invalid_values:
+            logger.warning(
+                "request_context_rejected",
+                extra={"request_id": "invalid"},
+            )
+            return self._context_response(
+                correlation_id,
+                400,
+                "Invalid request context",
+            )
+
+        if supplied_correlation_id and not (
+            supplied_workspace_id and supplied_active_role
+        ):
+            logger.warning(
+                "request_context_missing_scope",
+                extra={"request_id": correlation_id},
+            )
+            return self._context_response(
+                correlation_id,
+                400,
+                "Correlation ID requires workspace and role",
+            )
+
+        scope_error = self._record_scope(
+            correlation_id,
+            workspace_id,
+            active_role,
+        )
+        if scope_error:
+            logger.warning(
+                "request_context_scope_mismatch",
+                extra={"request_id": correlation_id},
+            )
+            return self._context_response(
+                correlation_id,
+                409,
+                "Correlation ID scope mismatch",
+            )
+
+        context = RequestContext(correlation_id, workspace_id, active_role)
+        token = _current_request_context.set(context)
+        request.state.request_context = context
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.error(
+                "request_context_exception",
+                extra={"request_id": correlation_id},
+            )
+            response = Response(
+                status_code=500,
+                content="Internal Server Error",
+            )
+        finally:
+            _current_request_context.reset(token)
+
+        response.headers["X-Correlation-ID"] = correlation_id
+        logger.info(
+            "request_context_completed",
+            extra={"request_id": correlation_id},
+        )
+        return response
+
+    def _record_scope(
+        self,
+        correlation_id: str,
+        workspace_id: str,
+        active_role: str,
+    ) -> bool:
+        scope = (workspace_id, active_role)
+        with self._lock:
+            existing = self._correlation_scopes.get(correlation_id)
+            if existing and existing != scope:
+                return True
+            self._correlation_scopes[correlation_id] = scope
+            self._correlation_scopes.move_to_end(correlation_id)
+            while (
+                len(self._correlation_scopes)
+                > self.max_tracked_correlations
+            ):
+                self._correlation_scopes.popitem(last=False)
+        return False
+
+    @staticmethod
+    def _context_response(
+        correlation_id: str,
+        status_code: int,
+        content: str,
+    ) -> Response:
+        response = Response(status_code=status_code, content=content)
+        if _valid_context_value(correlation_id):
+            response.headers["X-Correlation-ID"] = correlation_id
+        return response
+
+
 class AuthMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        if request.url.path.startswith("/api/v2") and request.url.path != "/api/v2/auth/token":
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable,
+    ) -> Response:
+        is_api_v2 = request.url.path.startswith("/api/v2")
+        is_token_request = request.url.path == "/api/v2/auth/token"
+        if is_api_v2 and not is_token_request:
             token = request.headers.get("Authorization", "")
             if not token.startswith("Bearer "):
                 return Response(status_code=401, content="Unauthorized")
@@ -26,14 +189,21 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self.window = window
         self._requests = {}
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable,
+    ) -> Response:
         client_ip = request.client.host if request.client else "unknown"
         now = time.time()
 
         if client_ip not in self._requests:
             self._requests[client_ip] = []
 
-        self._requests[client_ip] = [t for t in self._requests[client_ip] if now - t < self.window]
+        self._requests[client_ip] = [
+            t for t in self._requests[client_ip]
+            if now - t < self.window
+        ]
 
         if len(self._requests[client_ip]) >= self.max_requests:
             return Response(status_code=429, content="Too many requests")
@@ -43,11 +213,21 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
 
 class LoggingMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable,
+    ) -> Response:
         start = time.time()
         response = await call_next(request)
         duration = time.time() - start
-        logger.info(f"{request.method} {request.url.path} {response.status_code} {duration:.3f}s")
+        logger.info(
+            "%s %s %s %.3fs",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration,
+        )
         return response
 
 # 2019-03-01T18:35:19 update
