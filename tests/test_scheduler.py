@@ -1,4 +1,3 @@
-import pytest
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -35,6 +34,79 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_scheduled_task_dequeues_after_delay(self):
+        current_time = 1000.0
+        scheduler = TaskScheduler(clock=lambda: current_time)
+
+        task_id = scheduler.schedule({"type": "delayed"}, delay=5.0)
+        assert task_id in scheduler.scheduled_snapshot()
+
+        import asyncio
+        assert asyncio.run(scheduler.dequeue()) is None
+
+        current_time = 1005.0
+        task = asyncio.run(scheduler.dequeue())
+        assert task["id"] == task_id
+        assert task["type"] == "delayed"
+
+    def test_cluster_startup_reconciliation_is_staggered_and_audited(self):
+        scheduler = TaskScheduler(clock=lambda: 2000.0)
+
+        first_id = scheduler.schedule_periodic_reconciliation(
+            {"type": "reconcile-leases"},
+            reconciliation_key="lease-refresh",
+            startup_stagger_window=20.0,
+            cluster_started_at=2000.0,
+            node_id="node-a",
+        )
+        second_id = scheduler.schedule_periodic_reconciliation(
+            {"type": "reconcile-capacity"},
+            reconciliation_key="capacity-refresh",
+            startup_stagger_window=20.0,
+            cluster_started_at=2000.0,
+            node_id="node-a",
+        )
+
+        scheduled = scheduler.scheduled_snapshot()
+        first_due_at = scheduled[first_id]["due_at"]
+        second_due_at = scheduled[second_id]["due_at"]
+        assert 2000.0 <= first_due_at <= 2020.0
+        assert 2000.0 <= second_due_at <= 2020.0
+        assert first_due_at != second_due_at
+        assert (
+            scheduled[first_id]["task"]["audit"]["reason"]
+            == "cluster_startup_stagger"
+        )
+        assert (
+            scheduler.audit_log()[0]["action"]
+            == "maintenance_reconciliation_scheduled"
+        )
+
+    def test_duplicate_startup_reconciliation_is_deferred_atomically(self):
+        scheduler = TaskScheduler(clock=lambda: 3000.0)
+
+        first_id = scheduler.schedule_periodic_reconciliation(
+            {"type": "reconcile"},
+            reconciliation_key="scheduler-maintenance",
+            startup_stagger_window=15.0,
+            node_id="node-a",
+        )
+        duplicate_id = scheduler.schedule_periodic_reconciliation(
+            {"type": "reconcile"},
+            reconciliation_key="scheduler-maintenance",
+            startup_stagger_window=15.0,
+            node_id="node-b",
+        )
+
+        assert duplicate_id == first_id
+        assert list(scheduler.scheduled_snapshot()) == [first_id]
+        assert scheduler.audit_log()[-1] == {
+            "action": "maintenance_reconciliation_deferred",
+            "reconciliation_key": "scheduler-maintenance",
+            "task_id": first_id,
+            "reason": "duplicate_startup_reconciliation",
+        }
 
 # 2019-01-09T19:07:03 update
 

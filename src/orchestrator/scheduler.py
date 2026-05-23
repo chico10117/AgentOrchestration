@@ -1,9 +1,11 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
-import asyncio
+import hashlib
 import heapq
+import threading
 import time
-from typing import Any, Dict, Optional
+from collections import deque
+from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
 
@@ -31,55 +33,212 @@ class PriorityQueue:
 
 
 class TaskScheduler:
-    def __init__(self):
+    def __init__(
+        self,
+        clock: Optional[Callable[[], float]] = None,
+        audit_limit: int = 50,
+    ):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        self._scheduled: Dict[str, Dict] = {}
         self._in_flight: Dict[str, Dict] = {}
+        self._maintenance_index: Dict[str, str] = {}
+        self._audit = deque(maxlen=audit_limit)
+        self._clock = clock or time.time
+        self._lock = threading.RLock()
         self._max_retries = 3
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
-        task_id = str(uuid4())
-        task["id"] = task_id
-        task["enqueued_at"] = time.time()
-        task["retries"] = 0
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
+        with self._lock:
+            task_id = task.get("id") or str(uuid4())
+            task["id"] = task_id
+            task["enqueued_at"] = self._clock()
+            task["priority"] = priority
+            task["retries"] = task.get("retries", 0)
+            self._push_task(task, queue, priority)
+            return task_id
 
-        if queue not in self._queues:
-            self._queues[queue] = PriorityQueue()
-        self._queues[queue].push(task, priority)
-        return task_id
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
+        with self._lock:
+            task_id = task.get("id") or str(uuid4())
+            now = self._clock()
+            task["id"] = task_id
+            task["scheduled_at"] = now
+            task["priority"] = priority
+            task["retries"] = task.get("retries", 0)
+            self._scheduled[task_id] = {
+                "task": task,
+                "due_at": now + max(delay, 0),
+                "queue": queue,
+                "priority": priority,
+            }
+            return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
-        task_id = str(uuid4())
-        task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
-        return task_id
+    def schedule_periodic_reconciliation(
+        self,
+        task: Dict,
+        reconciliation_key: str,
+        queue: str = "default",
+        priority: int = 0,
+        startup_stagger_window: float = 30.0,
+        cluster_started_at: Optional[float] = None,
+        node_id: str = "default",
+    ) -> str:
+        with self._lock:
+            existing_id = self._maintenance_index.get(reconciliation_key)
+            if existing_id:
+                self._record_audit(
+                    "maintenance_reconciliation_deferred",
+                    reconciliation_key,
+                    existing_id,
+                    reason="duplicate_startup_reconciliation",
+                )
+                return existing_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
-        now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
-        for tid in expired:
-            task = self._scheduled.pop(tid)
-            if task:
-                self.enqueue(task, queue)
+            now = self._clock()
+            base_time = max(now, cluster_started_at or now)
+            stagger = self._stable_stagger(
+                reconciliation_key,
+                node_id,
+                startup_stagger_window,
+            )
+            delay = max((base_time + stagger) - now, 0)
+            task["maintenance_key"] = reconciliation_key
+            task["audit"] = {
+                "decision": "scheduled",
+                "reason": "cluster_startup_stagger",
+                "reconciliation_key": reconciliation_key,
+                "node_id": node_id,
+                "stagger_seconds": round(stagger, 6),
+                "scheduled_at": round(now, 6),
+                "due_at": round(now + delay, 6),
+            }
+            task_id = self.schedule(task, delay, queue, priority)
+            self._maintenance_index[reconciliation_key] = task_id
+            self._record_audit(
+                "maintenance_reconciliation_scheduled",
+                reconciliation_key,
+                task_id,
+                reason="cluster_startup_stagger",
+                stagger_seconds=round(stagger, 6),
+            )
+            return task_id
 
-        if queue in self._queues and len(self._queues[queue]) > 0:
-            task = self._queues[queue].pop()
-            if task:
-                self._in_flight[task["id"]] = task
-                return task
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+    ) -> Optional[Dict]:
+        with self._lock:
+            now = self._clock()
+            expired = [
+                task_id
+                for task_id, record in self._scheduled.items()
+                if record["due_at"] <= now and record["queue"] == queue
+            ]
+            for task_id in expired:
+                record = self._scheduled.pop(task_id)
+                self._push_task(
+                    record["task"],
+                    record["queue"],
+                    record["priority"],
+                )
+
+            if queue in self._queues and len(self._queues[queue]) > 0:
+                task = self._queues[queue].pop()
+                if task:
+                    self._in_flight[task["id"]] = task
+                    return task
         return None
 
     def complete(self, task_id: str) -> bool:
-        return self._in_flight.pop(task_id, None) is not None
+        with self._lock:
+            task = self._in_flight.pop(task_id, None)
+            if task:
+                self._release_maintenance_key(task)
+                return True
+            return False
 
     def fail(self, task_id: str, queue: str = "default") -> bool:
-        task = self._in_flight.pop(task_id, None)
-        if task:
-            task["retries"] += 1
-            if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
-                return True
+        with self._lock:
+            task = self._in_flight.pop(task_id, None)
+            if task:
+                task["retries"] += 1
+                if task["retries"] < self._max_retries:
+                    self._push_task(
+                        task,
+                        queue,
+                        priority=task.get("priority", 0),
+                    )
+                    return True
+                self._release_maintenance_key(task)
         return False
+
+    def scheduled_snapshot(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            return {
+                task_id: {
+                    "due_at": record["due_at"],
+                    "queue": record["queue"],
+                    "priority": record["priority"],
+                    "task": dict(record["task"]),
+                }
+                for task_id, record in self._scheduled.items()
+            }
+
+    def audit_log(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self._audit)
+
+    def _push_task(self, task: Dict, queue: str, priority: int) -> None:
+        if queue not in self._queues:
+            self._queues[queue] = PriorityQueue()
+        self._queues[queue].push(task, priority)
+
+    def _stable_stagger(
+        self,
+        reconciliation_key: str,
+        node_id: str,
+        window: float,
+    ) -> float:
+        if window <= 0:
+            return 0.0
+        seed = f"{reconciliation_key}:{node_id}".encode("utf-8")
+        bucket = int(hashlib.sha256(seed).hexdigest()[:8], 16)
+        return (bucket / 0xFFFFFFFF) * window
+
+    def _record_audit(
+        self,
+        action: str,
+        reconciliation_key: str,
+        task_id: str,
+        **metadata: Any,
+    ) -> None:
+        self._audit.append({
+            "action": action,
+            "reconciliation_key": reconciliation_key,
+            "task_id": task_id,
+            **metadata,
+        })
+
+    def _release_maintenance_key(self, task: Dict) -> None:
+        reconciliation_key = task.get("maintenance_key")
+        indexed_task_id = self._maintenance_index.get(reconciliation_key)
+        if (
+            reconciliation_key
+            and indexed_task_id == task.get("id")
+        ):
+            self._maintenance_index.pop(reconciliation_key, None)
 
 # 2019-04-25T08:37:12 update
 
