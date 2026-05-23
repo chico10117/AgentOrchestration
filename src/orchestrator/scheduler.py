@@ -1,9 +1,9 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
-import asyncio
 import heapq
+import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, List, Optional
 from uuid import uuid4
 
 
@@ -32,54 +32,243 @@ class PriorityQueue:
 
 class TaskScheduler:
     def __init__(self):
+        self._lock = threading.RLock()
         self._queues: Dict[str, PriorityQueue] = {}
         self._scheduled: Dict[str, float] = {}
         self._in_flight: Dict[str, Dict] = {}
+        self._ack_history: Dict[str, Dict] = {}
+        self._ack_audit: List[Dict] = []
         self._max_retries = 3
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
-        task_id = str(uuid4())
-        task["id"] = task_id
-        task["enqueued_at"] = time.time()
-        task["retries"] = 0
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
+        with self._lock:
+            task_id = str(uuid4())
+            task["id"] = task_id
+            task["enqueued_at"] = time.time()
+            task["retries"] = task.get("retries", 0)
+            task["priority"] = priority
+            task.pop("claimed_by", None)
+            task["lifecycle"] = "queued"
 
-        if queue not in self._queues:
-            self._queues[queue] = PriorityQueue()
-        self._queues[queue].push(task, priority)
-        return task_id
+            if queue not in self._queues:
+                self._queues[queue] = PriorityQueue()
+            self._queues[queue].push(task, priority)
+            return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
-        task_id = str(uuid4())
-        task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
-        return task_id
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
+        with self._lock:
+            task_id = str(uuid4())
+            task["id"] = task_id
+            self._scheduled[task_id] = time.time() + delay
+            return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
-        now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
-        for tid in expired:
-            task = self._scheduled.pop(tid)
-            if task:
-                self.enqueue(task, queue)
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+        worker_id: Optional[str] = None,
+    ) -> Optional[Dict]:
+        with self._lock:
+            now = time.time()
+            expired = [tid for tid, t in self._scheduled.items() if t <= now]
+            for tid in expired:
+                task = self._scheduled.pop(tid)
+                if task:
+                    self.enqueue(task, queue)
 
-        if queue in self._queues and len(self._queues[queue]) > 0:
-            task = self._queues[queue].pop()
-            if task:
-                self._in_flight[task["id"]] = task
-                return task
-        return None
+            if queue in self._queues and len(self._queues[queue]) > 0:
+                task = self._queues[queue].pop()
+                if task:
+                    task["claimed_by"] = worker_id
+                    task["lifecycle"] = "in_flight"
+                    self._in_flight[task["id"]] = task
+                    return task
+            return None
 
     def complete(self, task_id: str) -> bool:
-        return self._in_flight.pop(task_id, None) is not None
+        with self._lock:
+            return self._in_flight.pop(task_id, None) is not None
 
     def fail(self, task_id: str, queue: str = "default") -> bool:
-        task = self._in_flight.pop(task_id, None)
-        if task:
-            task["retries"] += 1
-            if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
-                return True
-        return False
+        with self._lock:
+            task = self._in_flight.pop(task_id, None)
+            if task:
+                task["retries"] += 1
+                if task["retries"] < self._max_retries:
+                    retry_task = dict(task)
+                    self.enqueue(
+                        retry_task,
+                        queue,
+                        priority=task.get("priority", 0),
+                    )
+                    return True
+            return False
+
+    def acknowledge_batch(
+        self,
+        worker_id: str,
+        acknowledgements: Iterable[Dict],
+        queue: str = "default",
+    ) -> Dict:
+        rows = list(acknowledgements)
+        with self._lock:
+            prepared = []
+            rejected = []
+            for index, ack in enumerate(rows):
+                task_id = ack.get("task_id")
+                action = ack.get("action")
+                if action not in {"complete", "fail"}:
+                    rejected.append(
+                        self._ack_decision(
+                            task_id,
+                            worker_id,
+                            action,
+                            "rejected",
+                            "invalid_action",
+                            index,
+                        )
+                    )
+                    continue
+
+                prior = self._ack_history.get(task_id)
+                if prior:
+                    if (
+                        prior["worker_id"] == worker_id
+                        and prior["action"] == action
+                    ):
+                        prepared.append((ack, "duplicate"))
+                    else:
+                        rejected.append(
+                            self._ack_decision(
+                                task_id,
+                                worker_id,
+                                action,
+                                "rejected",
+                                "conflicting_acknowledgement",
+                                index,
+                            )
+                        )
+                    continue
+
+                task = self._in_flight.get(task_id)
+                if not task:
+                    rejected.append(
+                        self._ack_decision(
+                            task_id,
+                            worker_id,
+                            action,
+                            "rejected",
+                            "not_in_flight",
+                            index,
+                        )
+                    )
+                    continue
+
+                if task.get("claimed_by") != worker_id:
+                    rejected.append(
+                        self._ack_decision(
+                            task_id,
+                            worker_id,
+                            action,
+                            "rejected",
+                            "wrong_worker",
+                            index,
+                        )
+                    )
+                    continue
+
+                prepared.append((ack, "apply"))
+
+            if rejected:
+                self._ack_audit.extend(rejected)
+                return {"ok": False, "accepted": [], "rejected": rejected}
+
+            accepted = []
+            for ack, mode in prepared:
+                task_id = ack["task_id"]
+                action = ack["action"]
+                if mode == "duplicate":
+                    decision = self._ack_decision(
+                        task_id,
+                        worker_id,
+                        action,
+                        "accepted",
+                        "duplicate",
+                    )
+                    self._ack_audit.append(decision)
+                    accepted.append(decision)
+                    continue
+
+                task = self._in_flight.pop(task_id)
+                if action == "complete":
+                    task["lifecycle"] = "completed"
+                else:
+                    task["lifecycle"] = "failed"
+                    task["retries"] += 1
+                    if task["retries"] < self._max_retries:
+                        retry_task = dict(task)
+                        self.enqueue(
+                            retry_task,
+                            queue,
+                            priority=task.get("priority", 0),
+                        )
+
+                self._ack_history[task_id] = {
+                    "worker_id": worker_id,
+                    "action": action,
+                    "accepted_at": time.time(),
+                }
+                decision = self._ack_decision(
+                    task_id,
+                    worker_id,
+                    action,
+                    "accepted",
+                    "applied",
+                )
+                self._ack_audit.append(decision)
+                accepted.append(decision)
+
+            return {"ok": True, "accepted": accepted, "rejected": []}
+
+    def ack_audit_log(self) -> List[Dict]:
+        with self._lock:
+            return list(self._ack_audit)
+
+    def in_flight_snapshot(self) -> Dict[str, Dict]:
+        with self._lock:
+            return dict(self._in_flight)
+
+    def _ack_decision(
+        self,
+        task_id: Optional[str],
+        worker_id: str,
+        action: Optional[str],
+        decision: str,
+        reason: str,
+        index: Optional[int] = None,
+    ) -> Dict:
+        record = {
+            "task_id": task_id,
+            "worker_id": worker_id,
+            "action": action,
+            "decision": decision,
+            "reason": reason,
+            "at": time.time(),
+        }
+        if index is not None:
+            record["index"] = index
+        return record
 
 # 2019-04-25T08:37:12 update
 

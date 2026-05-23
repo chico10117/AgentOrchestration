@@ -1,4 +1,5 @@
-import pytest
+import asyncio
+
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -12,7 +13,6 @@ class TestTaskScheduler:
 
     def test_dequeue_task(self):
         self.scheduler.enqueue({"type": "test", "payload": {"data": 1}})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert task is not None
         assert task["type"] == "test"
@@ -20,21 +20,100 @@ class TestTaskScheduler:
     def test_enqueue_multiple_priorities(self):
         self.scheduler.enqueue({"type": "low"}, priority=1)
         self.scheduler.enqueue({"type": "high"}, priority=10)
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert task["type"] == "high"
 
     def test_complete_task(self):
         self.scheduler.enqueue({"type": "test"})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.complete(task["id"])
 
     def test_fail_task_with_retry(self):
         self.scheduler.enqueue({"type": "test"})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_ack_batch_completes_owned_tasks(self):
+        self.scheduler.enqueue({"type": "test"})
+        task = asyncio.run(self.scheduler.dequeue(worker_id="worker-a"))
+
+        result = self.scheduler.acknowledge_batch(
+            "worker-a",
+            [{"task_id": task["id"], "action": "complete"}],
+        )
+
+        assert result["ok"] is True
+        assert result["accepted"][0]["reason"] == "applied"
+        assert task["id"] not in self.scheduler.in_flight_snapshot()
+        assert self.scheduler.ack_audit_log()[-1]["task_id"] == task["id"]
+
+    def test_ack_batch_rejects_wrong_worker_without_partial_commit(self):
+        self.scheduler.enqueue({"type": "first"})
+        self.scheduler.enqueue({"type": "second"})
+        first = asyncio.run(self.scheduler.dequeue(worker_id="worker-a"))
+        second = asyncio.run(self.scheduler.dequeue(worker_id="worker-b"))
+
+        result = self.scheduler.acknowledge_batch(
+            "worker-a",
+            [
+                {"task_id": first["id"], "action": "complete"},
+                {"task_id": second["id"], "action": "complete"},
+            ],
+        )
+
+        assert result["ok"] is False
+        assert result["rejected"][0]["reason"] == "wrong_worker"
+        in_flight = self.scheduler.in_flight_snapshot()
+        assert first["id"] in in_flight
+        assert second["id"] in in_flight
+
+    def test_ack_batch_duplicate_is_idempotent(self):
+        self.scheduler.enqueue({"type": "test"})
+        task = asyncio.run(self.scheduler.dequeue(worker_id="worker-a"))
+
+        first = self.scheduler.acknowledge_batch(
+            "worker-a",
+            [{"task_id": task["id"], "action": "complete"}],
+        )
+        duplicate = self.scheduler.acknowledge_batch(
+            "worker-a",
+            [{"task_id": task["id"], "action": "complete"}],
+        )
+
+        assert first["accepted"][0]["reason"] == "applied"
+        assert duplicate["ok"] is True
+        assert duplicate["accepted"][0]["reason"] == "duplicate"
+        assert task["id"] not in self.scheduler.in_flight_snapshot()
+
+    def test_ack_batch_rejects_stale_unclaimed_task(self):
+        result = self.scheduler.acknowledge_batch(
+            "worker-a",
+            [{"task_id": "missing", "action": "complete"}],
+        )
+
+        assert result["ok"] is False
+        assert result["rejected"][0]["reason"] == "not_in_flight"
+
+    def test_ack_batch_fail_requeues_once(self):
+        self.scheduler.enqueue({"type": "test"})
+        task = asyncio.run(self.scheduler.dequeue(worker_id="worker-a"))
+        original_task_id = task["id"]
+
+        result = self.scheduler.acknowledge_batch(
+            "worker-a",
+            [{"task_id": original_task_id, "action": "fail"}],
+        )
+        duplicate = self.scheduler.acknowledge_batch(
+            "worker-a",
+            [{"task_id": original_task_id, "action": "fail"}],
+        )
+        retry = asyncio.run(self.scheduler.dequeue(worker_id="worker-a"))
+
+        assert result["ok"] is True
+        assert duplicate["accepted"][0]["reason"] == "duplicate"
+        assert retry is not None
+        assert retry["id"] != original_task_id
+        assert retry["retries"] == 1
 
 # 2019-01-09T19:07:03 update
 
