@@ -1,10 +1,10 @@
 """Agent Registry — Manages agent lifecycle and metadata."""
 
-import json
+import threading
 import time
 import uuid
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Union
 
 
 class AgentStatus(Enum):
@@ -21,57 +21,122 @@ class AgentRegistry:
         self.storage_backend = storage_backend
         self._agents: Dict[str, Dict[str, Any]] = {}
         self._index: Dict[str, List[str]] = {}
+        self._lock = threading.RLock()
+        self._transition_audit: List[Dict[str, Any]] = []
 
-    def register(self, name: str, agent_type: str, config: Optional[Dict] = None) -> str:
-        agent_id = str(uuid.uuid4())
-        timestamp = time.time()
-        self._agents[agent_id] = {
-            "id": agent_id,
-            "name": name,
-            "type": agent_type,
-            "status": AgentStatus.PENDING.value,
-            "config": config or {},
-            "created_at": timestamp,
-            "updated_at": timestamp,
-            "version": "1.0.0",
-            "metrics": {"tasks_completed": 0, "errors": 0, "uptime": 0},
-        }
-        group = agent_type.split(".")[0]
-        if group not in self._index:
-            self._index[group] = []
-        self._index[group].append(agent_id)
-        return agent_id
+    def register(
+        self,
+        name: str,
+        agent_type: str,
+        config: Optional[Dict] = None,
+    ) -> str:
+        with self._lock:
+            agent_id = str(uuid.uuid4())
+            timestamp = time.time()
+            self._agents[agent_id] = {
+                "id": agent_id,
+                "name": name,
+                "type": agent_type,
+                "status": AgentStatus.PENDING.value,
+                "status_revision": 0,
+                "config": config or {},
+                "created_at": timestamp,
+                "updated_at": timestamp,
+                "version": "1.0.0",
+                "metrics": {"tasks_completed": 0, "errors": 0, "uptime": 0},
+            }
+            group = agent_type.split(".")[0]
+            if group not in self._index:
+                self._index[group] = []
+            self._index[group].append(agent_id)
+            return agent_id
 
     def get(self, agent_id: str) -> Optional[Dict[str, Any]]:
-        return self._agents.get(agent_id)
+        with self._lock:
+            agent = self._agents.get(agent_id)
+            return dict(agent) if agent else None
 
-    def list(self, status: Optional[AgentStatus] = None, group: Optional[str] = None) -> List[Dict[str, Any]]:
-        agents = self._agents.values()
-        if status:
-            agents = [a for a in agents if a["status"] == status.value]
-        if group:
-            agent_ids = self._index.get(group, [])
-            agents = [a for a in agents if a["id"] in agent_ids]
-        return list(agents)
+    def list(
+        self,
+        status: Optional[AgentStatus] = None,
+        group: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        with self._lock:
+            agents = list(self._agents.values())
+            if status:
+                agents = [a for a in agents if a["status"] == status.value]
+            if group:
+                agent_ids = self._index.get(group, [])
+                agents = [a for a in agents if a["id"] in agent_ids]
+            return [dict(agent) for agent in agents]
 
     def update_status(self, agent_id: str, status: AgentStatus) -> bool:
-        if agent_id not in self._agents:
-            return False
-        self._agents[agent_id]["status"] = status.value
-        self._agents[agent_id]["updated_at"] = time.time()
-        return True
+        with self._lock:
+            if agent_id not in self._agents:
+                return False
+            self._set_status(agent_id, status)
+            return True
+
+    def transition_status(
+        self,
+        agent_id: str,
+        expected: Union[AgentStatus, Iterable[AgentStatus]],
+        status: AgentStatus,
+        reason: str,
+    ) -> bool:
+        with self._lock:
+            agent = self._agents.get(agent_id)
+            if not agent:
+                return False
+
+            expected_values = self._status_values(expected)
+            current_status = agent["status"]
+            accepted = current_status in expected_values
+            if accepted:
+                self._set_status(agent_id, status)
+
+            self._transition_audit.append({
+                "agent_id": agent_id,
+                "from_status": current_status,
+                "to_status": status.value,
+                "accepted": accepted,
+                "reason": reason,
+                "revision": agent["status_revision"],
+                "timestamp": time.time(),
+            })
+            return accepted
+
+    def transition_audit(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(entry) for entry in self._transition_audit]
 
     def delete(self, agent_id: str) -> bool:
-        if agent_id not in self._agents:
-            return False
-        agent = self._agents.pop(agent_id)
-        group = agent["type"].split(".")[0]
-        if group in self._index and agent_id in self._index[group]:
-            self._index[group].remove(agent_id)
-        return True
+        with self._lock:
+            if agent_id not in self._agents:
+                return False
+            agent = self._agents.pop(agent_id)
+            group = agent["type"].split(".")[0]
+            if group in self._index and agent_id in self._index[group]:
+                self._index[group].remove(agent_id)
+            return True
 
     def count(self) -> int:
-        return len(self._agents)
+        with self._lock:
+            return len(self._agents)
+
+    def _set_status(self, agent_id: str, status: AgentStatus) -> None:
+        agent = self._agents[agent_id]
+        agent["status"] = status.value
+        agent["status_revision"] = agent.get("status_revision", 0) + 1
+        agent["updated_at"] = time.time()
+
+    def _status_values(
+        self,
+        statuses: Union[AgentStatus, Iterable[AgentStatus]],
+    ) -> List[str]:
+        if isinstance(statuses, AgentStatus):
+            return [statuses.value]
+        return [status.value for status in statuses]
 
 # 2019-01-29T11:24:49 update
 

@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List
 
 from src.agent import AgentRegistry, AgentStatus
 from src.orchestrator.scheduler import TaskScheduler
@@ -46,21 +46,40 @@ class OrchestrationEngine:
         task_id = task["id"]
         agent_id = task["target_agent"]
         logger.info(f"Executing task {task_id} on agent {agent_id}")
-
-        for hook in self._hooks["pre_execute"]:
-            await hook(task)
+        claimed_agent = False
 
         try:
+            claimed_agent = self.registry.transition_status(
+                agent_id,
+                expected=[AgentStatus.PENDING, AgentStatus.PAUSED],
+                status=AgentStatus.RUNNING,
+                reason=f"resume_task:{task_id}",
+            )
+            if not claimed_agent:
+                raise RuntimeError(f"Agent {agent_id} is not resumable")
+
             agent = self.registry.get(agent_id)
             if not agent:
                 raise ValueError(f"Agent {agent_id} not found")
 
-            self.registry.update_status(agent_id, AgentStatus.RUNNING)
+            for hook in self._hooks["pre_execute"]:
+                await hook(task)
+
             result = await asyncio.wait_for(
                 self._run_agent_task(agent, task),
                 timeout=self.agent_timeout,
             )
-            self.registry.update_status(agent_id, AgentStatus.PAUSED)
+            if not self.registry.transition_status(
+                agent_id,
+                expected=AgentStatus.RUNNING,
+                status=AgentStatus.PAUSED,
+                reason=f"pause_after_task:{task_id}",
+            ):
+                logger.warning(
+                    "Agent %s changed state before task %s completed",
+                    agent_id,
+                    task_id,
+                )
 
             for hook in self._hooks["post_execute"]:
                 await hook(task, result)
@@ -68,6 +87,13 @@ class OrchestrationEngine:
             logger.info(f"Task {task_id} completed successfully")
 
         except Exception as e:
+            if claimed_agent:
+                self.registry.transition_status(
+                    agent_id,
+                    expected=AgentStatus.RUNNING,
+                    status=AgentStatus.FAILED,
+                    reason=f"task_failed:{task_id}",
+                )
             logger.error(f"Task {task_id} failed: {e}")
             for hook in self._hooks["on_error"]:
                 await hook(task, e)
@@ -82,7 +108,10 @@ class OrchestrationEngine:
         )
 
     def _execute_in_thread(self, agent: Dict, task: Dict) -> Any:
-        return {"status": "completed", "output": f"Task {task['id']} processed by {agent['name']}"}
+        return {
+            "status": "completed",
+            "output": f"Task {task['id']} processed by {agent['name']}",
+        }
 
 # 2019-04-24T14:55:39 update
 
