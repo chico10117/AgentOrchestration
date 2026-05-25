@@ -1,5 +1,9 @@
 import pytest
-from src.agent.registry import AgentRegistry, AgentStatus
+from src.agent.registry import (
+    AgentRegistry,
+    AgentStatus,
+    DataLocalityPolicyError,
+)
 
 
 class TestAgentRegistry:
@@ -47,6 +51,109 @@ class TestAgentRegistry:
 
     def test_delete_nonexistent_agent(self):
         assert not self.registry.delete("nonexistent-id")
+
+    def test_resolve_handlers_filters_by_data_locality(self):
+        eu_agent = self.registry.register(
+            "eu-handler",
+            "worker.processor",
+            config={
+                "data_locality": {
+                    "region": "eu-west",
+                    "allowed_data_regions": ["eu"],
+                },
+            },
+        )
+        us_agent = self.registry.register(
+            "us-handler",
+            "worker.processor",
+            config={
+                "data_locality": {
+                    "region": "us-east",
+                    "allowed_data_regions": ["us"],
+                },
+            },
+        )
+        unscoped_agent = self.registry.register(
+            "unscoped-handler",
+            "worker.processor",
+        )
+
+        self.registry.update_status(eu_agent, AgentStatus.RUNNING)
+        self.registry.update_status(us_agent, AgentStatus.RUNNING)
+        self.registry.update_status(unscoped_agent, AgentStatus.RUNNING)
+
+        handlers = self.registry.resolve_handlers(
+            "worker.processor",
+            data_region="eu",
+            status=AgentStatus.RUNNING,
+        )
+
+        assert [handler["id"] for handler in handlers] == [eu_agent]
+        audit = self.registry.locality_audit()
+        assert any(
+            entry["agent_id"] == us_agent
+            and entry["reason"] == "data_region_not_allowed"
+            for entry in audit
+        )
+        assert any(
+            entry["reason"] == "missing_data_locality_policy"
+            for entry in audit
+        )
+
+    def test_register_rejects_invalid_locality_policy(self):
+        with pytest.raises(DataLocalityPolicyError):
+            self.registry.register(
+                "bad-handler",
+                "worker.processor",
+                config={
+                    "data_locality": {
+                        "region": "eu-west",
+                        "allowed_data_regions": "eu",
+                    },
+                },
+            )
+
+        assert self.registry.count() == 0
+
+    def test_resolver_cache_invalidates_on_registry_changes(self):
+        first = self.registry.register(
+            "first-eu-handler",
+            "worker.processor",
+            config={
+                "data_locality": {
+                    "region": "eu-west",
+                    "allowed_data_regions": ["eu"],
+                },
+            },
+        )
+        self.registry.update_status(first, AgentStatus.RUNNING)
+
+        initial = self.registry.resolve_handlers(
+            "worker.processor",
+            data_region="eu",
+            status=AgentStatus.RUNNING,
+        )
+        assert [handler["id"] for handler in initial] == [first]
+
+        second = self.registry.register(
+            "second-eu-handler",
+            "worker.processor",
+            config={
+                "data_locality": {
+                    "region": "eu-central",
+                    "allowed_data_regions": ["eu"],
+                },
+            },
+        )
+        self.registry.update_status(second, AgentStatus.RUNNING)
+
+        refreshed = self.registry.resolve_handlers(
+            "worker.processor",
+            data_region="eu",
+            status=AgentStatus.RUNNING,
+        )
+
+        assert [handler["id"] for handler in refreshed] == [first, second]
 
 # 2019-01-23T10:28:57 update
 
