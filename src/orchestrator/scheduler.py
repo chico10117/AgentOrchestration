@@ -1,10 +1,15 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
 import asyncio
+import inspect
 import heapq
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
+
+
+class QueuePausedError(RuntimeError):
+    """Raised when new queue intake is disabled for maintenance."""
 
 
 class PriorityQueue:
@@ -33,34 +38,109 @@ class PriorityQueue:
 class TaskScheduler:
     def __init__(self):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        self._scheduled: Dict[str, Dict] = {}
         self._in_flight: Dict[str, Dict] = {}
         self._max_retries = 3
+        self._intake_paused = False
+        self._pause_reason: Optional[str] = None
+        self._paused_at: Optional[float] = None
+        self._operator_alerts: List[str] = []
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
+    @property
+    def intake_paused(self) -> bool:
+        return self._intake_paused
+
+    @property
+    def operator_alerts(self) -> List[str]:
+        return list(self._operator_alerts)
+
+    def pause_intake(self, reason: str) -> None:
+        if not reason:
+            raise ValueError("pause reason is required")
+        self._intake_paused = True
+        self._pause_reason = reason
+        self._paused_at = time.time()
+
+    def resume_intake(self) -> None:
+        self._intake_paused = False
+        self._pause_reason = None
+        self._paused_at = None
+
+    def maintenance_status(self) -> Dict[str, Any]:
+        return {
+            "intake_paused": self._intake_paused,
+            "pause_reason": self._pause_reason,
+            "paused_at": self._paused_at,
+            "queued_tasks": sum(len(queue) for queue in self._queues.values()),
+            "scheduled_tasks": len(self._scheduled),
+            "leased_tasks": len(self._in_flight),
+            "operator_alerts": self.operator_alerts,
+        }
+
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
+        if self._intake_paused:
+            raise QueuePausedError(
+                f"queue intake is paused: {self._pause_reason}"
+            )
+
         task_id = str(uuid4())
         task["id"] = task_id
         task["enqueued_at"] = time.time()
         task["retries"] = 0
+        task["priority"] = priority
 
-        if queue not in self._queues:
-            self._queues[queue] = PriorityQueue()
-        self._queues[queue].push(task, priority)
+        self._push_existing(task, queue, priority)
         return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
+        if self._intake_paused:
+            raise QueuePausedError(
+                f"queue intake is paused: {self._pause_reason}"
+            )
+
         task_id = str(uuid4())
         task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
+        task["enqueued_at"] = time.time()
+        task["retries"] = 0
+        task["priority"] = priority
+        task["queue"] = queue
+        self._scheduled[task_id] = {
+            "task": task,
+            "queue": queue,
+            "priority": priority,
+            "run_at": time.time() + delay,
+        }
         return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+    ) -> Optional[Dict]:
         now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
+        expired = [
+            tid
+            for tid, scheduled in self._scheduled.items()
+            if scheduled["run_at"] <= now
+        ]
         for tid in expired:
-            task = self._scheduled.pop(tid)
-            if task:
-                self.enqueue(task, queue)
+            scheduled = self._scheduled.pop(tid)
+            self._push_existing(
+                scheduled["task"],
+                scheduled["queue"],
+                scheduled["priority"],
+            )
 
         if queue in self._queues and len(self._queues[queue]) > 0:
             task = self._queues[queue].pop()
@@ -77,9 +157,68 @@ class TaskScheduler:
         if task:
             task["retries"] += 1
             if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
+                self._push_existing(
+                    task,
+                    queue,
+                    priority=task.get("priority", 0),
+                )
                 return True
         return False
+
+    async def run_maintenance(
+        self,
+        migration: Callable[[], Any],
+        *,
+        reason: str,
+        drain_timeout: float = 30.0,
+    ) -> Any:
+        """Pause new intake, wait for leased tasks, then run migration.
+
+        New enqueue/schedule calls fail while maintenance is active. Already
+        leased tasks can complete or retry through the scheduler's internal
+        path, and a failed migration leaves intake paused with an alert.
+        """
+        self.pause_intake(reason)
+        try:
+            drained = await self.wait_for_drain(timeout=drain_timeout)
+            if not drained:
+                raise TimeoutError(
+                    "timed out waiting for leased tasks to drain"
+                )
+
+            result = migration()
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:
+            self._operator_alerts.append(
+                f"maintenance failed while intake paused: {reason}: {exc}"
+            )
+            raise
+
+        self.resume_intake()
+        return result
+
+    async def wait_for_drain(
+        self,
+        timeout: float = 30.0,
+        interval: float = 0.05,
+    ) -> bool:
+        deadline = time.time() + timeout
+        while self._in_flight:
+            if time.time() >= deadline:
+                return False
+            await asyncio.sleep(interval)
+        return True
+
+    def _push_existing(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> None:
+        if queue not in self._queues:
+            self._queues[queue] = PriorityQueue()
+        self._queues[queue].push(task, priority)
 
 # 2019-04-25T08:37:12 update
 

@@ -1,5 +1,5 @@
 import pytest
-from src.orchestrator.scheduler import TaskScheduler
+from src.orchestrator.scheduler import QueuePausedError, TaskScheduler
 
 
 class TestTaskScheduler:
@@ -35,6 +35,91 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_pause_blocks_new_intake_with_health_message(self):
+        self.scheduler.pause_intake("schema migration")
+
+        with pytest.raises(QueuePausedError):
+            self.scheduler.enqueue({"type": "new"})
+
+        status = self.scheduler.maintenance_status()
+        assert status["intake_paused"] is True
+        assert status["pause_reason"] == "schema migration"
+        assert status["queued_tasks"] == 0
+        assert status["leased_tasks"] == 0
+
+    def test_resume_reopens_queue_intake(self):
+        self.scheduler.pause_intake("schema migration")
+        self.scheduler.resume_intake()
+
+        task_id = self.scheduler.enqueue({"type": "new"})
+
+        assert task_id is not None
+        assert self.scheduler.maintenance_status()["intake_paused"] is False
+
+    def test_existing_leased_task_can_drain_while_intake_paused(self):
+        self.scheduler.enqueue({"type": "existing"})
+        import asyncio
+        task = asyncio.run(self.scheduler.dequeue())
+
+        self.scheduler.pause_intake("schema migration")
+
+        with pytest.raises(QueuePausedError):
+            self.scheduler.enqueue({"type": "new"})
+        assert self.scheduler.complete(task["id"])
+        assert asyncio.run(self.scheduler.wait_for_drain(timeout=0.01))
+
+    def test_failed_leased_task_retry_does_not_require_new_intake(self):
+        self.scheduler.enqueue({"type": "existing"})
+        import asyncio
+        task = asyncio.run(self.scheduler.dequeue())
+
+        self.scheduler.pause_intake("schema migration")
+
+        assert self.scheduler.fail(task["id"])
+        retry = asyncio.run(self.scheduler.dequeue())
+        assert retry["id"] == task["id"]
+        assert retry["retries"] == 1
+
+    def test_successful_maintenance_resumes_intake_after_drain(self):
+        ran = []
+
+        def migration():
+            ran.append("migration")
+            return "ok"
+
+        import asyncio
+        result = asyncio.run(
+            self.scheduler.run_maintenance(
+                migration,
+                reason="schema migration",
+                drain_timeout=0.01,
+            )
+        )
+
+        assert result == "ok"
+        assert ran == ["migration"]
+        assert self.scheduler.maintenance_status()["intake_paused"] is False
+
+    def test_failed_maintenance_leaves_pause_with_operator_alert(self):
+        def migration():
+            raise RuntimeError("migration failed")
+
+        import asyncio
+        with pytest.raises(RuntimeError):
+            asyncio.run(
+                self.scheduler.run_maintenance(
+                    migration,
+                    reason="schema migration",
+                    drain_timeout=0.01,
+                )
+            )
+
+        status = self.scheduler.maintenance_status()
+        assert status["intake_paused"] is True
+        assert status["pause_reason"] == "schema migration"
+        assert status["operator_alerts"]
+        assert "migration failed" in status["operator_alerts"][0]
 
 # 2019-01-09T19:07:03 update
 
